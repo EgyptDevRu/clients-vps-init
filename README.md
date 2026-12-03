@@ -53,9 +53,10 @@ Supervisord runs as root, so whoever can write its configs or use its socket con
 
 **Every 30 minutes** it also scans projects, as each site user (UID 1000-59999) via `setpriv`. This switches the UID without a PAM login session, so no `systemd --user` is started:
 
-1. Resolves PHP (`$HOME/bin/php`, then `/opt/php85|84|83/bin/php`) and finds every `artisan` under `~/www` (max depth 4).
-2. Creates `~/supervisor/<project>.conf` when no file references that project yet.
-3. Removes files in `~/supervisor` whose project (`artisan`) no longer exists.
+1. Resolves PHP (`$HOME/bin/php`, then `/opt/php85|84|83/bin/php`).
+2. Finds Laravel apps under `~/www` (see [Project discovery](#project-discovery) below).
+3. Creates `~/supervisor/<project>.conf` when no file references that project yet.
+4. Removes files in `~/supervisor` whose project (`artisan`) no longer exists, and removes **auto-managed** configs still pinned to a versioned `releases/<id>` path.
 
 Configs of deleted accounts are removed on the next 5-minute run. Server-side events are logged to syslog with the tag `activate-worker` (`journalctl -t activate-worker`).
 
@@ -64,6 +65,17 @@ Default worker (`numprocs=2`):
 ```text
 queue:work --queue=telegram,default --sleep=3 --tries=3 --max-time=3600
 ```
+
+### Project discovery
+
+| Layout | What is registered | Worker `directory` / `artisan` |
+| ------ | ------------------ | ------------------------------ |
+| Classic Laravel (no `releases/`) | Each `artisan` under `~/www` (max depth 4), same as before | The real project root |
+| Versioned symlink deploy (`releases/<sha>` + live app symlink) | **Not** each release tree. Only the **live app symlink** (e.g. `…/rsl-crm` → `releases/<sha>`) | The **symlink** path so `queue:restart` follows the current release |
+
+Why: attaching a worker to every `releases/<id>` would multiply `numprocs` and run the same queue job many times while old releases are kept.
+
+If you previously had auto-generated SHA/legacy worker configs under `~/supervisor/`, the next full scan deletes those **managed** files and creates one symlink-based config. **User-edited** release-pinned files are left alone — empty them (comments only) or delete them to stop duplicate workers.
 
 ---
 

@@ -30,6 +30,16 @@
 #   - An empty (or comments-only) <project>.conf disables that project.
 #   - Deleted files are recreated; files for removed projects are deleted.
 #
+# Classic Laravel (no releases/): unchanged — find ~/www/**/artisan (maxdepth 4).
+#
+# Versioned symlink deploy (releases/<id> + live app symlink):
+#   - Skip artisan under */releases/*, */shared/*, */.repo/* (avoids one worker
+#     program per kept release → duplicate queue consumers).
+#   - Discover live deploy symlinks (…/app -> releases/<id>) and register
+#     workers on the symlink path so queue:restart follows the current release.
+#   - Remove auto-managed configs still pinned to releases/ on each scan.
+#     User-edited configs are left alone (empty them to disable).
+#
 
 set -euo pipefail
 shopt -s nullglob
@@ -201,6 +211,69 @@ cleanup_removed_projects() {
     done
 }
 
+# True when an artisan path lives under versioned releases/shared/.repo trees.
+is_releases_tree_artisan() {
+    case "$1" in
+        */releases/*/artisan) return 0 ;;
+        */shared/*/artisan) return 0 ;;
+        */.repo/*/artisan) return 0 ;;
+    esac
+    return 1
+}
+
+# Drop auto-managed workers pinned to releases/<id> (duplicate queue consumers).
+# User-edited configs are left alone — empty them to disable.
+cleanup_release_pinned_managed_configs() {
+    local conf
+    for conf in "${USER_CONF_DIR}"/*.conf; do
+        [[ -f "${conf}" && -O "${conf}" ]] || continue
+        is_managed "${conf}" || continue
+        if grep -qE '[[:space:]](/[^[:space:]]*/releases/[^[:space:]]+/artisan)([[:space:]]|$)' "${conf}" \
+            || grep -qE 'directory=.*/releases/[^[:space:]]+' "${conf}"; then
+            rm -f "${conf}"
+            echo "  Removed release-pinned managed worker: ${conf}"
+        fi
+    done
+}
+
+# Emit NUL-separated artisan paths that should own queue workers.
+# Classic apps: real artisan files outside releases/shared/.repo.
+# Versioned apps: artisan via the live deploy symlink path (not releases/<id>).
+collect_laravel_artisan_paths() {
+    local artisan link target
+    local -A seen=()
+
+    while IFS= read -r -d '' artisan; do
+        if is_releases_tree_artisan "${artisan}"; then
+            continue
+        fi
+        if [[ -n "${seen[${artisan}]:-}" ]]; then
+            continue
+        fi
+        seen["${artisan}"]=1
+        printf '%s\0' "${artisan}"
+    done < <(find "${WWW_ROOT}" -maxdepth 4 -name artisan -type f -print0 2>/dev/null)
+
+    # …/site/appname -> releases/<sha>  ⇒  use …/site/appname/artisan (stable)
+    while IFS= read -r -d '' link; do
+        target="$(readlink -f "${link}" 2>/dev/null || true)"
+        [[ -n "${target}" ]] || continue
+        case "${target}" in
+            */releases/*) ;;
+            *) continue ;;
+        esac
+        artisan="${link}/artisan"
+        if [[ ! -f "${artisan}" ]]; then
+            continue
+        fi
+        if [[ -n "${seen[${artisan}]:-}" ]]; then
+            continue
+        fi
+        seen["${artisan}"]=1
+        printf '%s\0' "${artisan}"
+    done < <(find "${WWW_ROOT}" -maxdepth 3 -type l -print0 2>/dev/null)
+}
+
 # Rewrite already-migrated old-style files in ~/supervisor (in place).
 normalize_legacy_user_files() {
     local conf tmp
@@ -245,11 +318,13 @@ user_scan() {
         echo "No usable PHP binary found (checked \$HOME/bin/php, /opt/php85|84|83/bin/php)."
     fi
 
+    cleanup_release_pinned_managed_configs
+
     local artisan found=0
     while IFS= read -r -d '' artisan; do
         process_project "${artisan}"
         found=$((found + 1))
-    done < <(find "${WWW_ROOT}" -maxdepth 4 -name artisan -type f -print0 2>/dev/null)
+    done < <(collect_laravel_artisan_paths)
 
     cleanup_removed_projects
 
